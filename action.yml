@@ -15,10 +15,20 @@ inputs:
   github-token:
     description: GitHub token used to query release metadata
     required: false
+  cache:
+    description:
+      Whether to save and restore branch builds with the Actions cache, so a
+      commit is only compiled once across jobs and workflow runs
+    required: false
+    default: 'true'
 
 outputs:
   installed-version:
     description: Normalized Sprocket version that was installed
+  cache-hit:
+    description:
+      For branch builds, true when the build was reused from a cache and false
+      when it was compiled; not set for release installs
 
 runs:
   using: node24

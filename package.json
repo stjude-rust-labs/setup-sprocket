@@ -19,6 +19,7 @@
     "all": "npm run check && npm run package"
   },
   "dependencies": {
+    "@actions/cache": "6.3.0",
     "@actions/core": "3.0.1",
     "@actions/tool-cache": "4.0.0",
     "@octokit/rest": "22.0.1"

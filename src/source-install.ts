@@ -1,8 +1,9 @@
 import { execFile } from 'node:child_process';
-import { access, mkdtemp, rm } from 'node:fs/promises';
+import { access, mkdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import * as cache from '@actions/cache';
 import * as core from '@actions/core';
 import * as toolCache from '@actions/tool-cache';
 
@@ -11,6 +12,11 @@ import { REPOSITORY_URL } from './github.js';
 import type { Platform } from './platform.js';
 
 const executeFile = promisify(execFile);
+/**
+ * Bump to invalidate every persisted branch build, for example when the cached
+ * directory layout changes.
+ */
+const PERSISTENT_CACHE_SCHEMA = 'v1';
 const SOURCE_VERSION_PATTERN =
   /^sprocket\s+v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?=$|[\s+-])/;
 
@@ -22,6 +28,17 @@ export interface SourceInstallation {
   readonly executablePath: string;
   /** The normalized package version reported by `sprocket --version`. */
   readonly version: string;
+  /** Whether the build came from a cache instead of being compiled. */
+  readonly cacheHit: boolean;
+}
+
+/** Options that control how a source revision is installed. */
+export interface SourceInstallOptions {
+  /**
+   * Whether to restore and save builds with the Actions cache service, so they
+   * are reused across jobs and workflow runs on GitHub-hosted runners.
+   */
+  readonly persistentCache: boolean;
 }
 
 /** Side-effecting source installation collaborators. */
@@ -35,8 +52,11 @@ export interface SourceInstallDependencies {
     version: string,
     architecture: string,
   ): Promise<string>;
-  /** Creates an empty temporary Cargo install root. */
-  makeTempDirectory(): Promise<string>;
+  /**
+   * Creates an empty Cargo install root at a stable path. The Actions cache
+   * records absolute paths, so the path must be the same in every run.
+   */
+  makeWorkDirectory(): Promise<string>;
   /** Removes a directory tree after installation succeeds or fails. */
   removeDirectory(path: string): Promise<void>;
   /** Verifies that a path exists. */
@@ -45,12 +65,28 @@ export interface SourceInstallDependencies {
   execute(file: string, arguments_: readonly string[]): Promise<string>;
   /** Logs a source-installation milestone. */
   info(message: string): void;
+  /** Logs a non-fatal problem, such as a failed persistent cache operation. */
+  warning(message: string): void;
+  /** Reports whether the Actions cache service is available on this runner. */
+  isPersistentCacheAvailable(): boolean;
+  /** Restores `paths` from the Actions cache; resolves to the key on a hit. */
+  restoreCache(paths: string[], key: string): Promise<string | undefined>;
+  /** Saves `paths` to the Actions cache under `key`. */
+  saveCache(paths: string[], key: string): Promise<number>;
 }
 
 const defaultDependencies: SourceInstallDependencies = {
   find: toolCache.find,
   cacheDir: toolCache.cacheDir,
-  makeTempDirectory: () => mkdtemp(join(tmpdir(), 'setup-sprocket-source-')),
+  async makeWorkDirectory(): Promise<string> {
+    const path = join(
+      process.env.RUNNER_TEMP ?? tmpdir(),
+      'setup-sprocket-source',
+    );
+    await rm(path, { recursive: true, force: true });
+    await mkdir(path, { recursive: true });
+    return path;
+  },
   removeDirectory: (path) => rm(path, { recursive: true, force: true }),
   access,
   async execute(file, arguments_): Promise<string> {
@@ -58,7 +94,19 @@ const defaultDependencies: SourceInstallDependencies = {
     return result.stdout;
   },
   info: core.info,
+  warning: core.warning,
+  isPersistentCacheAvailable: cache.isFeatureAvailable,
+  restoreCache: (paths, key) => cache.restoreCache(paths, key),
+  saveCache: (paths, key) => cache.saveCache(paths, key),
 };
+
+/** Returns the Actions cache key for a source revision and platform. */
+export function persistentCacheKey(
+  revision: BranchRevision,
+  platform: Platform,
+): string {
+  return `setup-sprocket-${PERSISTENT_CACHE_SCHEMA}-branch-${revision.commitSha}-${platform.target}`;
+}
 
 /** Extracts and normalizes the package version from `sprocket --version`. */
 export function parseSprocketVersion(output: string): string {
@@ -79,10 +127,18 @@ export function parseSprocketVersion(output: string): string {
   return `v${Number(major)}.${Number(minor)}.${Number(patch)}`;
 }
 
-/** Builds, caches, and smoke-tests an immutable Sprocket source revision. */
+/**
+ * Builds, caches, and smoke-tests an immutable Sprocket source revision.
+ *
+ * Looks in the runner's tool cache first, then (when enabled and available) in
+ * the Actions cache, and only builds from source when both miss. Fresh builds
+ * are saved to both. Actions cache failures are logged as warnings and never
+ * fail the installation, because the cache is an optimization.
+ */
 export async function installSource(
   revision: BranchRevision,
   platform: Platform,
+  options: SourceInstallOptions = { persistentCache: true },
   dependencies: SourceInstallDependencies = defaultDependencies,
 ): Promise<SourceInstallation> {
   const cacheVersion = `0.0.0-branch.${revision.commitSha}`;
@@ -90,60 +146,36 @@ export async function installSource(
     `Checking cache for Sprocket branch \`${revision.name}\` at \`${revision.commitSha}\` for target \`${platform.target}\`.`,
   );
   let directory = dependencies.find('sprocket', cacheVersion, platform.target);
+  let cacheHit = directory !== '';
 
-  if (directory === '') {
+  if (cacheHit) {
     dependencies.info(
-      `No cached build found for commit \`${revision.commitSha}\`; building from source.`,
+      `Using cached Sprocket branch \`${revision.name}\` from \`${directory}\`.`,
     );
-    const root = await dependencies.makeTempDirectory();
+  } else {
+    const root = await dependencies.makeWorkDirectory();
     try {
-      const sourceDirectory = join(root, 'source');
-      dependencies.info(
-        `Cloning \`${REPOSITORY_URL}\` into \`${sourceDirectory}\`.`,
-      );
-      await withContext('Failed to clone the Sprocket repository', () =>
-        dependencies.execute('git', [
-          'clone',
-          '--filter=blob:none',
-          '--no-checkout',
-          REPOSITORY_URL,
-          sourceDirectory,
-        ]),
-      );
-      dependencies.info(`Checking out commit \`${revision.commitSha}\`.`);
-      await withContext(
-        `Failed to check out Sprocket branch ${revision.name} at ${revision.commitSha}`,
-        () =>
-          dependencies.execute('git', [
-            '-C',
-            sourceDirectory,
-            'checkout',
-            '--detach',
-            revision.commitSha,
-          ]),
-      );
-      dependencies.info(
-        `Building Sprocket from \`${sourceDirectory}\` with \`cargo install --locked\`.`,
-      );
-      await withContext(
-        `Failed to install Sprocket branch ${revision.name} at ${revision.commitSha}`,
-        () =>
-          dependencies.execute('cargo', [
-            'install',
-            '--path',
-            sourceDirectory,
-            '--locked',
-            '--root',
-            root,
-            'sprocket',
-          ]),
-      );
       const binDirectory = join(root, 'bin');
-      const installedExecutable = join(binDirectory, platform.executable);
-      await withContext(
-        `Cargo did not install ${platform.executable} for Sprocket branch ${revision.name}`,
-        () => dependencies.access(installedExecutable),
-      );
+      const key = persistentCacheKey(revision, platform);
+      const usePersistentCache =
+        options.persistentCache && dependencies.isPersistentCacheAvailable();
+
+      if (usePersistentCache) {
+        cacheHit = await restorePersistentBuild(
+          binDirectory,
+          key,
+          platform,
+          dependencies,
+        );
+      }
+
+      if (!cacheHit) {
+        dependencies.info(
+          `No cached build found for commit \`${revision.commitSha}\`; building from source.`,
+        );
+        await buildFromSource(revision, platform, root, dependencies);
+      }
+
       dependencies.info(
         `Caching source build for commit \`${revision.commitSha}\`.`,
       );
@@ -157,13 +189,13 @@ export async function installSource(
             platform.target,
           ),
       );
+
+      if (usePersistentCache && !cacheHit) {
+        await savePersistentBuild(binDirectory, key, dependencies);
+      }
     } finally {
       await dependencies.removeDirectory(root);
     }
-  } else {
-    dependencies.info(
-      `Using cached Sprocket branch \`${revision.name}\` from \`${directory}\`.`,
-    );
   }
 
   const executablePath = join(directory, platform.executable);
@@ -180,7 +212,112 @@ export async function installSource(
     directory,
     executablePath,
     version,
+    cacheHit,
   };
+}
+
+/** Restores a build from the Actions cache; returns whether it is usable. */
+async function restorePersistentBuild(
+  binDirectory: string,
+  key: string,
+  platform: Platform,
+  dependencies: SourceInstallDependencies,
+): Promise<boolean> {
+  dependencies.info(
+    `Restoring build from the Actions cache with key \`${key}\`.`,
+  );
+  try {
+    if ((await dependencies.restoreCache([binDirectory], key)) === undefined) {
+      dependencies.info('No Actions cache entry found.');
+      return false;
+    }
+    await dependencies.access(join(binDirectory, platform.executable));
+    dependencies.info('Restored build from the Actions cache.');
+    return true;
+  } catch (error) {
+    dependencies.warning(
+      `Could not restore Sprocket from the Actions cache; building from source instead: ${describe(error)}`,
+    );
+    return false;
+  }
+}
+
+/** Saves a fresh build to the Actions cache; failures are only warnings. */
+async function savePersistentBuild(
+  binDirectory: string,
+  key: string,
+  dependencies: SourceInstallDependencies,
+): Promise<void> {
+  dependencies.info(`Saving build to the Actions cache with key \`${key}\`.`);
+  try {
+    // `saveCache` logs and returns -1 for most failures, such as another job
+    // saving the same key first.
+    if ((await dependencies.saveCache([binDirectory], key)) !== -1) {
+      dependencies.info('Saved build to the Actions cache.');
+    }
+  } catch (error) {
+    dependencies.warning(
+      `Could not save Sprocket to the Actions cache: ${describe(error)}`,
+    );
+  }
+}
+
+/** Clones the revision into `root` and installs it with Cargo into `root/bin`. */
+async function buildFromSource(
+  revision: BranchRevision,
+  platform: Platform,
+  root: string,
+  dependencies: SourceInstallDependencies,
+): Promise<void> {
+  const sourceDirectory = join(root, 'source');
+  dependencies.info(
+    `Cloning \`${REPOSITORY_URL}\` into \`${sourceDirectory}\`.`,
+  );
+  await withContext('Failed to clone the Sprocket repository', () =>
+    dependencies.execute('git', [
+      'clone',
+      '--filter=blob:none',
+      '--no-checkout',
+      REPOSITORY_URL,
+      sourceDirectory,
+    ]),
+  );
+  dependencies.info(`Checking out commit \`${revision.commitSha}\`.`);
+  await withContext(
+    `Failed to check out Sprocket branch ${revision.name} at ${revision.commitSha}`,
+    () =>
+      dependencies.execute('git', [
+        '-C',
+        sourceDirectory,
+        'checkout',
+        '--detach',
+        revision.commitSha,
+      ]),
+  );
+  dependencies.info(
+    `Building Sprocket from \`${sourceDirectory}\` with \`cargo install --locked\`.`,
+  );
+  await withContext(
+    `Failed to install Sprocket branch ${revision.name} at ${revision.commitSha}`,
+    () =>
+      dependencies.execute('cargo', [
+        'install',
+        '--path',
+        sourceDirectory,
+        '--locked',
+        '--root',
+        root,
+        'sprocket',
+      ]),
+  );
+  await withContext(
+    `Cargo did not install ${platform.executable} for Sprocket branch ${revision.name}`,
+    () => dependencies.access(join(root, 'bin', platform.executable)),
+  );
+}
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 async function withContext<T>(
@@ -190,7 +327,6 @@ async function withContext<T>(
   try {
     return await operation();
   } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(`${message}: ${detail}`, { cause: error });
+    throw new Error(`${message}: ${describe(error)}`, { cause: error });
   }
 }

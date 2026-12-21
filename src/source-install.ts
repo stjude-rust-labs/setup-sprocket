@@ -250,9 +250,11 @@ async function savePersistentBuild(
 ): Promise<void> {
   dependencies.info(`Saving build to the Actions cache with key \`${key}\`.`);
   try {
-    // `saveCache` logs and returns -1 for most failures, such as another job
-    // saving the same key first.
-    if ((await dependencies.saveCache([binDirectory], key)) !== -1) {
+    // `saveCache` returns the new cache ID on success. For most failures, such
+    // as another job saving the same key first, it logs the reason and returns
+    // -1, so treat anything other than a positive ID as not saved.
+    const cacheId = await dependencies.saveCache([binDirectory], key);
+    if (cacheId > 0) {
       dependencies.info('Saved build to the Actions cache.');
     }
   } catch (error) {

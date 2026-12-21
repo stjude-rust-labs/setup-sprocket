@@ -488,20 +488,23 @@ describe('installSource with the Actions cache', () => {
     expect(installation.directory).toBe('/tool/cache/sprocket');
   });
 
-  it('does not report a save that the cache service skipped', async () => {
-    const mocks = dependencies();
-    mocks.isPersistentCacheAvailable.mockReturnValue(true);
-    // `saveCache` returns -1 after logging, for example when another job saved
-    // the same key first.
-    mocks.saveCache.mockResolvedValue(-1);
+  // `saveCache` returns -1 after logging, for example when another job saved
+  // the same key first. Anything other than a positive cache ID is not a save.
+  it.each([-1, -2, 0, Number.NaN])(
+    'does not report a save when the cache service returns %s',
+    async (cacheId) => {
+      const mocks = dependencies();
+      mocks.isPersistentCacheAvailable.mockReturnValue(true);
+      mocks.saveCache.mockResolvedValue(cacheId);
 
-    await installSource(revision, platform, enabled, mocks.deps);
+      await installSource(revision, platform, enabled, mocks.deps);
 
-    expect(mocks.info).not.toHaveBeenCalledWith(
-      'Saved build to the Actions cache.',
-    );
-    expect(mocks.warning).not.toHaveBeenCalled();
-  });
+      expect(mocks.info).not.toHaveBeenCalledWith(
+        'Saved build to the Actions cache.',
+      );
+      expect(mocks.warning).not.toHaveBeenCalled();
+    },
+  );
 
   it('skips the Actions cache when disabled', async () => {
     const mocks = dependencies();

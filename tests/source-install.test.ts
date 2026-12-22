@@ -5,15 +5,17 @@ import { resolvePlatform } from '../src/platform.js';
 import {
   installSource,
   parseSprocketVersion,
+  persistentCacheKey,
   type SourceInstallDependencies,
+  type SourceInstallOptions,
 } from '../src/source-install.js';
 
 interface MockedDependencies {
   deps: SourceInstallDependencies;
   find: ReturnType<typeof vi.fn<SourceInstallDependencies['find']>>;
   cacheDir: ReturnType<typeof vi.fn<SourceInstallDependencies['cacheDir']>>;
-  makeTempDirectory: ReturnType<
-    typeof vi.fn<SourceInstallDependencies['makeTempDirectory']>
+  makeWorkDirectory: ReturnType<
+    typeof vi.fn<SourceInstallDependencies['makeWorkDirectory']>
   >;
   removeDirectory: ReturnType<
     typeof vi.fn<SourceInstallDependencies['removeDirectory']>
@@ -21,7 +23,17 @@ interface MockedDependencies {
   access: ReturnType<typeof vi.fn<SourceInstallDependencies['access']>>;
   execute: ReturnType<typeof vi.fn<SourceInstallDependencies['execute']>>;
   info: ReturnType<typeof vi.fn<SourceInstallDependencies['info']>>;
+  warning: ReturnType<typeof vi.fn<SourceInstallDependencies['warning']>>;
+  isPersistentCacheAvailable: ReturnType<
+    typeof vi.fn<SourceInstallDependencies['isPersistentCacheAvailable']>
+  >;
+  restoreCache: ReturnType<
+    typeof vi.fn<SourceInstallDependencies['restoreCache']>
+  >;
+  saveCache: ReturnType<typeof vi.fn<SourceInstallDependencies['saveCache']>>;
 }
+
+const enabled: SourceInstallOptions = { persistentCache: true };
 
 const revision: BranchRevision = {
   name: 'main',
@@ -33,8 +45,8 @@ function dependencies(): MockedDependencies {
   const cacheDir = vi
     .fn<SourceInstallDependencies['cacheDir']>()
     .mockResolvedValue('/tool/cache/sprocket');
-  const makeTempDirectory = vi
-    .fn<SourceInstallDependencies['makeTempDirectory']>()
+  const makeWorkDirectory = vi
+    .fn<SourceInstallDependencies['makeWorkDirectory']>()
     .mockResolvedValue('/tmp/source-root');
   const removeDirectory = vi
     .fn<SourceInstallDependencies['removeDirectory']>()
@@ -51,23 +63,43 @@ function dependencies(): MockedDependencies {
       return Promise.resolve('sprocket 0.28.0 (0123456 2026-07-30)');
     });
   const info = vi.fn<SourceInstallDependencies['info']>();
+  const warning = vi.fn<SourceInstallDependencies['warning']>();
+  // The Actions cache service is unavailable by default, as it is outside
+  // GitHub Actions; persistent cache tests enable it explicitly.
+  const isPersistentCacheAvailable = vi
+    .fn<SourceInstallDependencies['isPersistentCacheAvailable']>()
+    .mockReturnValue(false);
+  const restoreCache = vi
+    .fn<SourceInstallDependencies['restoreCache']>()
+    .mockResolvedValue(undefined);
+  const saveCache = vi
+    .fn<SourceInstallDependencies['saveCache']>()
+    .mockResolvedValue(1);
 
   return {
     find,
     cacheDir,
-    makeTempDirectory,
+    makeWorkDirectory,
     removeDirectory,
     access,
     execute,
     info,
+    warning,
+    isPersistentCacheAvailable,
+    restoreCache,
+    saveCache,
     deps: {
       find,
       cacheDir,
-      makeTempDirectory,
+      makeWorkDirectory,
       removeDirectory,
       access,
       execute,
       info,
+      warning,
+      isPersistentCacheAvailable,
+      restoreCache,
+      saveCache,
     },
   };
 }
@@ -134,7 +166,7 @@ describe('installSource', () => {
     const { deps, cacheDir, execute, info, removeDirectory } = dependencies();
     const platform = resolvePlatform('Linux', 'X64');
 
-    const installation = await installSource(revision, platform, deps);
+    const installation = await installSource(revision, platform, enabled, deps);
 
     expect(execute).toHaveBeenNthCalledWith(1, 'git', [
       'clone',
@@ -169,6 +201,7 @@ describe('installSource', () => {
       directory: '/tool/cache/sprocket',
       executablePath: '/tool/cache/sprocket/sprocket',
       version: 'v0.28.0',
+      cacheHit: false,
     });
     expect(removeDirectory).toHaveBeenCalledWith('/tmp/source-root');
     expect(info.mock.calls).toEqual([
@@ -191,13 +224,13 @@ describe('installSource', () => {
   });
 
   it('reuses a commit-specific cache entry', async () => {
-    const { deps, execute, find, info, makeTempDirectory } = dependencies();
+    const { deps, execute, find, info, makeWorkDirectory } = dependencies();
     const platform = resolvePlatform('Windows', 'X64');
     find.mockReturnValue('/tool/cache/sprocket');
 
-    await installSource(revision, platform, deps);
+    await installSource(revision, platform, enabled, deps);
 
-    expect(makeTempDirectory).not.toHaveBeenCalled();
+    expect(makeWorkDirectory).not.toHaveBeenCalled();
     expect(execute).toHaveBeenCalledWith('/tool/cache/sprocket/sprocket.exe', [
       '--version',
     ]);
@@ -221,6 +254,7 @@ describe('installSource', () => {
     const promise = installSource(
       revision,
       resolvePlatform('Linux', 'X64'),
+      enabled,
       deps,
     );
     await expectContextualError(
@@ -239,6 +273,7 @@ describe('installSource', () => {
     const promise = installSource(
       revision,
       resolvePlatform('Linux', 'X64'),
+      enabled,
       deps,
     );
 
@@ -259,6 +294,7 @@ describe('installSource', () => {
     const promise = installSource(
       revision,
       resolvePlatform('Linux', 'X64'),
+      enabled,
       deps,
     );
 
@@ -278,6 +314,7 @@ describe('installSource', () => {
     const promise = installSource(
       revision,
       resolvePlatform('Linux', 'X64'),
+      enabled,
       deps,
     );
 
@@ -295,6 +332,7 @@ describe('installSource', () => {
     const promise = installSource(
       revision,
       resolvePlatform('Linux', 'X64'),
+      enabled,
       deps,
     );
 
@@ -306,5 +344,207 @@ describe('installSource', () => {
       `Installed Sprocket branch main at ${revision.commitSha} did not report a valid version: Could not determine the installed Sprocket version from "unexpected".`,
       expectedCause,
     );
+  });
+});
+
+describe('persistentCacheKey', () => {
+  it('includes the schema, commit, and target', () => {
+    expect(persistentCacheKey(revision, resolvePlatform('Linux', 'X64'))).toBe(
+      `setup-sprocket-v1-branch-${revision.commitSha}-x86_64-unknown-linux-gnu`,
+    );
+  });
+});
+
+describe('installSource with the Actions cache', () => {
+  const platform = resolvePlatform('Linux', 'X64');
+  const key = persistentCacheKey(revision, platform);
+
+  function gitAndCargoCalls(
+    execute: ReturnType<typeof vi.fn<SourceInstallDependencies['execute']>>,
+  ): string[] {
+    return execute.mock.calls
+      .map(([file]) => file)
+      .filter((file) => file === 'git' || file === 'cargo');
+  }
+
+  it('reuses a build restored from the Actions cache without compiling', async () => {
+    const mocks = dependencies();
+    mocks.isPersistentCacheAvailable.mockReturnValue(true);
+    mocks.restoreCache.mockResolvedValue(key);
+
+    const installation = await installSource(
+      revision,
+      platform,
+      enabled,
+      mocks.deps,
+    );
+
+    expect(mocks.restoreCache).toHaveBeenCalledWith(
+      ['/tmp/source-root/bin'],
+      key,
+    );
+    expect(gitAndCargoCalls(mocks.execute)).toEqual([]);
+    expect(mocks.access).toHaveBeenCalledWith('/tmp/source-root/bin/sprocket');
+    expect(mocks.cacheDir).toHaveBeenCalledWith(
+      '/tmp/source-root/bin',
+      'sprocket',
+      `0.0.0-branch.${revision.commitSha}`,
+      platform.target,
+    );
+    expect(mocks.saveCache).not.toHaveBeenCalled();
+    expect(mocks.removeDirectory).toHaveBeenCalledWith('/tmp/source-root');
+    expect(installation.cacheHit).toBe(true);
+    expect(mocks.info.mock.calls).toEqual([
+      [
+        `Checking cache for Sprocket branch \`main\` at \`${revision.commitSha}\` for target \`${platform.target}\`.`,
+      ],
+      [`Restoring build from the Actions cache with key \`${key}\`.`],
+      ['Restored build from the Actions cache.'],
+      [`Caching source build for commit \`${revision.commitSha}\`.`],
+      ['Verifying executable `/tool/cache/sprocket/sprocket`.'],
+    ]);
+  });
+
+  it('builds on an Actions cache miss and saves the result', async () => {
+    const mocks = dependencies();
+    mocks.isPersistentCacheAvailable.mockReturnValue(true);
+
+    const installation = await installSource(
+      revision,
+      platform,
+      enabled,
+      mocks.deps,
+    );
+
+    expect(gitAndCargoCalls(mocks.execute)).toEqual(['git', 'git', 'cargo']);
+    expect(mocks.saveCache).toHaveBeenCalledWith(['/tmp/source-root/bin'], key);
+    // The tool cache copy happens before the save, while the build still exists.
+    expect(mocks.cacheDir.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.saveCache.mock.invocationCallOrder[0] ?? 0,
+    );
+    expect(installation.cacheHit).toBe(false);
+    expect(mocks.info).toHaveBeenCalledWith('No Actions cache entry found.');
+    expect(mocks.info).toHaveBeenCalledWith(
+      'Saved build to the Actions cache.',
+    );
+    expect(mocks.warning).not.toHaveBeenCalled();
+  });
+
+  it('builds when restoring fails, with a warning', async () => {
+    const mocks = dependencies();
+    mocks.isPersistentCacheAvailable.mockReturnValue(true);
+    mocks.restoreCache.mockRejectedValue(new Error('invalid key'));
+
+    const installation = await installSource(
+      revision,
+      platform,
+      enabled,
+      mocks.deps,
+    );
+
+    expect(gitAndCargoCalls(mocks.execute)).toEqual(['git', 'git', 'cargo']);
+    expect(mocks.warning).toHaveBeenCalledWith(
+      'Could not restore Sprocket from the Actions cache; building from source instead: invalid key',
+    );
+    expect(installation.cacheHit).toBe(false);
+  });
+
+  it('builds when a restored entry has no executable, with a warning', async () => {
+    const mocks = dependencies();
+    mocks.isPersistentCacheAvailable.mockReturnValue(true);
+    mocks.restoreCache.mockResolvedValue(key);
+    mocks.access.mockRejectedValueOnce(new Error('ENOENT'));
+
+    const installation = await installSource(
+      revision,
+      platform,
+      enabled,
+      mocks.deps,
+    );
+
+    expect(gitAndCargoCalls(mocks.execute)).toEqual(['git', 'git', 'cargo']);
+    expect(mocks.warning).toHaveBeenCalledWith(
+      'Could not restore Sprocket from the Actions cache; building from source instead: ENOENT',
+    );
+    expect(mocks.saveCache).toHaveBeenCalledWith(['/tmp/source-root/bin'], key);
+    expect(installation.cacheHit).toBe(false);
+  });
+
+  it('still installs when saving throws, with a warning', async () => {
+    const mocks = dependencies();
+    mocks.isPersistentCacheAvailable.mockReturnValue(true);
+    mocks.saveCache.mockRejectedValue(new Error('key is too long'));
+
+    const installation = await installSource(
+      revision,
+      platform,
+      enabled,
+      mocks.deps,
+    );
+
+    expect(mocks.warning).toHaveBeenCalledWith(
+      'Could not save Sprocket to the Actions cache: key is too long',
+    );
+    expect(installation.directory).toBe('/tool/cache/sprocket');
+  });
+
+  // `saveCache` returns -1 after logging, for example when another job saved
+  // the same key first. Anything other than a positive cache ID is not a save.
+  it.each([-1, -2, 0, Number.NaN])(
+    'does not report a save when the cache service returns %s',
+    async (cacheId) => {
+      const mocks = dependencies();
+      mocks.isPersistentCacheAvailable.mockReturnValue(true);
+      mocks.saveCache.mockResolvedValue(cacheId);
+
+      await installSource(revision, platform, enabled, mocks.deps);
+
+      expect(mocks.info).not.toHaveBeenCalledWith(
+        'Saved build to the Actions cache.',
+      );
+      expect(mocks.warning).not.toHaveBeenCalled();
+    },
+  );
+
+  it('skips the Actions cache when disabled', async () => {
+    const mocks = dependencies();
+    mocks.isPersistentCacheAvailable.mockReturnValue(true);
+
+    await installSource(
+      revision,
+      platform,
+      { persistentCache: false },
+      mocks.deps,
+    );
+
+    expect(mocks.restoreCache).not.toHaveBeenCalled();
+    expect(mocks.saveCache).not.toHaveBeenCalled();
+    expect(gitAndCargoCalls(mocks.execute)).toEqual(['git', 'git', 'cargo']);
+  });
+
+  it('skips the Actions cache when the service is unavailable', async () => {
+    const mocks = dependencies();
+
+    await installSource(revision, platform, enabled, mocks.deps);
+
+    expect(mocks.restoreCache).not.toHaveBeenCalled();
+    expect(mocks.saveCache).not.toHaveBeenCalled();
+  });
+
+  it('prefers the tool cache over the Actions cache', async () => {
+    const mocks = dependencies();
+    mocks.isPersistentCacheAvailable.mockReturnValue(true);
+    mocks.find.mockReturnValue('/tool/cache/sprocket');
+
+    const installation = await installSource(
+      revision,
+      platform,
+      enabled,
+      mocks.deps,
+    );
+
+    expect(mocks.restoreCache).not.toHaveBeenCalled();
+    expect(mocks.makeWorkDirectory).not.toHaveBeenCalled();
+    expect(installation.cacheHit).toBe(true);
   });
 });

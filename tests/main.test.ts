@@ -17,11 +17,16 @@ const release: Release = {
   assets: [],
 };
 
-function dependencies(version = '', branch = ''): ActionDependencies {
+function dependencies(
+  version = '',
+  branch = '',
+  cache = '',
+): ActionDependencies {
   return {
     getInput: vi.fn((name: string) => {
       if (name === 'version') return version;
       if (name === 'branch') return branch;
+      if (name === 'cache') return cache;
       if (name === 'github-token') return 'token';
       return '';
     }),
@@ -44,6 +49,7 @@ function dependencies(version = '', branch = ''): ActionDependencies {
       directory: '/tool/source',
       executablePath: '/tool/source/sprocket',
       version: 'v0.28.0',
+      cacheHit: false,
     }),
     environment: {
       RUNNER_OS: 'Linux',
@@ -110,10 +116,12 @@ describe('run', () => {
     expect(deps.installSource).toHaveBeenCalledWith(
       expect.objectContaining({ name: 'feature/example' }),
       platform,
+      { persistentCache: true },
     );
     expect(deps.addPath).toHaveBeenCalledWith('/tool/source');
     expect(deps.resolveRelease).not.toHaveBeenCalled();
     expect(deps.setOutput).toHaveBeenCalledWith('installed-version', 'v0.28.0');
+    expect(deps.setOutput).toHaveBeenCalledWith('cache-hit', 'false');
     expect(deps.info).toHaveBeenNthCalledWith(
       1,
       'Resolving Sprocket branch `feature/example` for `Linux/X64`.',
@@ -125,6 +133,49 @@ describe('run', () => {
     expect(deps.info).toHaveBeenNthCalledWith(
       3,
       'Installed Sprocket `v0.28.0` at `/tool/source/sprocket`.',
+    );
+  });
+
+  it('reports a branch build reused from a cache', async () => {
+    const deps = dependencies('', 'main');
+    vi.mocked(deps.installSource).mockResolvedValue({
+      directory: '/tool/source',
+      executablePath: '/tool/source/sprocket',
+      version: 'v0.28.0',
+      cacheHit: true,
+    });
+    await run(deps);
+    expect(deps.setOutput).toHaveBeenCalledWith('cache-hit', 'true');
+  });
+
+  it.each([
+    ['false', false],
+    ['FALSE', false],
+    [' true ', true],
+  ])('passes cache input %j to the source install', async (input, expected) => {
+    const deps = dependencies('', 'main', input);
+    await run(deps);
+    expect(deps.installSource).toHaveBeenCalledWith(
+      expect.anything(),
+      platform,
+      { persistentCache: expected },
+    );
+  });
+
+  it('rejects a cache input that is not a boolean', async () => {
+    const deps = dependencies('', 'main', 'sometimes');
+    await expect(run(deps)).rejects.toThrow(
+      'cache must be true or false, not "sometimes".',
+    );
+    expect(deps.installSource).not.toHaveBeenCalled();
+  });
+
+  it('does not set cache-hit for release installs', async () => {
+    const deps = dependencies('0.27.0');
+    await run(deps);
+    expect(deps.setOutput).not.toHaveBeenCalledWith(
+      'cache-hit',
+      expect.anything(),
     );
   });
 

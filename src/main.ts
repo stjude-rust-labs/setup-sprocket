@@ -14,7 +14,11 @@ import {
   type ReleaseApi,
   resolveRelease,
 } from './release.js';
-import { installSource, type SourceInstallation } from './source-install.js';
+import {
+  installSource,
+  type SourceInstallation,
+  type SourceInstallOptions,
+} from './source-install.js';
 
 /** Side-effecting collaborators required by {@link run}, injectable for testing. */
 export interface ActionDependencies {
@@ -45,6 +49,7 @@ export interface ActionDependencies {
   installSource: (
     revision: BranchRevision,
     platform: Platform,
+    options: SourceInstallOptions,
   ) => Promise<SourceInstallation>;
   /** The runner process environment, providing `RUNNER_OS` and `RUNNER_ARCH`. */
   environment: NodeJS.ProcessEnv;
@@ -61,15 +66,37 @@ const defaultDependencies: ActionDependencies = {
   resolveBranch,
   resolvePlatform,
   installRelease,
-  installSource,
+  installSource: (revision, platform, options) =>
+    installSource(revision, platform, options),
   environment: process.env,
 };
 
+/** Parses a boolean action input, treating an empty value as `defaultValue`. */
+function parseBooleanInput(
+  name: string,
+  value: string,
+  defaultValue: boolean,
+): boolean {
+  switch (value.trim().toLowerCase()) {
+    case '':
+      return defaultValue;
+    case 'true':
+      return true;
+    case 'false':
+      return false;
+    default:
+      throw new Error(
+        `${name} must be true or false, not ${JSON.stringify(value)}.`,
+      );
+  }
+}
+
 /**
  * Entry point for the `setup-sprocket` GitHub Action.
- * Reads `version`, `branch`, and `github-token` inputs, resolves and installs
- * the requested Sprocket release or branch, adds its directory to `PATH`, and
- * sets the `installed-version` output.
+ * Reads `version`, `branch`, `cache`, and `github-token` inputs, resolves and
+ * installs the requested Sprocket release or branch, adds its directory to
+ * `PATH`, and sets the `installed-version` output (plus `cache-hit` for branch
+ * builds).
  *
  * @throws When `RUNNER_OS` or `RUNNER_ARCH` are absent, or when any
  *   resolution or installation step fails.
@@ -91,6 +118,11 @@ export async function run(
     );
   }
 
+  const persistentCache = parseBooleanInput(
+    'cache',
+    dependencies.getInput('cache'),
+    true,
+  );
   const token = dependencies.getInput('github-token').trim();
   const platform = dependencies.resolvePlatform(os, arch);
 
@@ -105,9 +137,11 @@ export async function run(
     const sourceInstallation = await dependencies.installSource(
       revision,
       platform,
+      { persistentCache },
     );
     installation = sourceInstallation;
     installedVersion = sourceInstallation.version;
+    dependencies.setOutput('cache-hit', String(sourceInstallation.cacheHit));
     dependencies.info(
       `Installed Sprocket branch \`${revision.name}\` at \`${revision.commitSha}\` from source.`,
     );

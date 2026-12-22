@@ -52,9 +52,32 @@ a Rust toolchain compatible with that revision; the action does not install or
 select a toolchain.
 
 The action resolves the branch head to a full commit SHA before invoking
-`cargo install --locked` and caches the result by commit and runner platform. A
-branch can move between workflow runs, so use a release `version` when the
-installed source must remain stable without additional pinning.
+`cargo install --locked`. A branch can move between workflow runs, so use a
+release `version` when the installed source must remain stable without
+additional pinning.
+
+Branch builds are cached by commit and runner platform in the runner's tool
+cache and, so later jobs and workflow runs can skip compilation, in the GitHub
+Actions cache. Set `cache: false` to always build from source. The `cache-hit`
+output is `true` when a branch build was reused from either cache:
+
+```yaml
+- uses: stjude-rust-labs/setup-sprocket@v1
+  id: sprocket
+  with:
+    branch: main
+- run: echo "Reused cached build: ${{ steps.sprocket.outputs.cache-hit }}"
+```
+
+Actions cache entries follow GitHub's
+[usage limits and eviction policy](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#usage-limits-and-eviction-policy):
+entries not restored for seven days are removed, and the least recently used
+entries are removed first when a repository exceeds its cache size limit. A
+build for a commit that the branch has moved past is never restored again, so it
+expires without manual cleanup. Entries saved from a pull request or feature
+branch are visible only to that ref; entries saved from the default branch are
+visible to every branch, so a scheduled default-branch job can warm the cache
+for pull requests.
 
 `version` defaults to `latest`. Exact versions may include or omit the leading
 `v`. The action supports Sprocket `v0.8.0` and newer because earlier releases do
